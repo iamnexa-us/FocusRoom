@@ -494,19 +494,24 @@ wait_no_instances() {   # $1=timeout(s)
     return 1
 }
 
-start_plain() {   # $1=porta → processo avulso (sem supervisor); imprime o pid quando sobe
+start_plain() {   # $1=porta → processo avulso (sem supervisor), devolvido por um "ceifador" silencioso
     local port="$1" launcher="nohup"
     command -v setsid >/dev/null 2>&1 && launcher="setsid nohup"
-    # O "&" vale SÓ para o comando com seus redirecionamentos. Se valesse para uma lista
-    # ("cd X && nohup … &"), o bash ficaria como pai do servidor, esperando-o — e herdando o
-    # stdout do CLI: um `focusroom start | tee log` nunca terminava (o pipe ficava aberto).
+    # O ceifador (subshell em background) espera o servidor para recolhê-lo quando ele morrer —
+    # sem processo zumbi onde o PID 1 não é um init (containers). Ele troca os três descritores
+    # por `exec` (cópia definitiva, sem o fd alto que o bash guarda ao redirecionar uma FUNÇÃO):
+    # por isso esta função é silenciosa e nunca é chamada com `> arquivo` — um filho que herde
+    # o stdout de quem chamou segura um pipe para sempre (`focusroom start | tee log` travava).
     (
+        exec > /dev/null 2>&1 < /dev/null
         cd "$APP_DIR" 2>/dev/null || exit 0
         # shellcheck disable=SC2086
         PORT="$port" HOST="$APP_HOST" $launcher "$CLI_SELF" _run "$port" >> "$LOG" 2>&1 < /dev/null &
-    )
+        wait
+    ) &
     sleep 0.4
-    pid_on_port "$port"
+    pid_on_port "$port" > /dev/null 2>&1 || true
+    return 0
 }
 
 install_health() {   # rc 0 = arquivos essenciais + Node utilizável; senão imprime o que falta
@@ -784,7 +789,7 @@ persist_enable() {   # $1=porta $2=registrar-e-subir-agora(1) | só registrar pa
             if ! systemd_enable "$port" "$now"; then persist_disable; die "$(tr_ "não consegui habilitar a unidade systemd" "could not enable the systemd unit")"; fi
             ;;
         cron)
-            if [ "$now" = 1 ]; then start_plain "$port" >/dev/null; fi
+            if [ "$now" = 1 ]; then start_plain "$port"; fi
             cron_sync "$port"
             cron_has || die "$(tr_ "a linha @reboot não foi gravada no crontab" "the @reboot line was not saved to crontab")"
             ;;

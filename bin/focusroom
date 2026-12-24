@@ -467,19 +467,24 @@ wait_no_instances() {   # $1=timeout(s)
     return 1
 }
 
-start_plain() {   # $1=porta → processo avulso (sem supervisor); imprime o pid quando sobe
+start_plain() {   # $1=porta → processo avulso (sem supervisor), devolvido por um "ceifador" silencioso
     local port="$1" launcher="nohup"
     command -v setsid >/dev/null 2>&1 && launcher="setsid nohup"
-    # O "&" vale SÓ para o comando com seus redirecionamentos. Se valesse para uma lista
-    # ("cd X && nohup … &"), o bash ficaria como pai do servidor, esperando-o — e herdando o
-    # stdout do CLI: um `focusroom start | tee log` nunca terminava (o pipe ficava aberto).
+    # O ceifador (subshell em background) espera o servidor para recolhê-lo quando ele morrer —
+    # sem processo zumbi onde o PID 1 não é um init (containers). Ele troca os três descritores
+    # por `exec` (cópia definitiva, sem o fd alto que o bash guarda ao redirecionar uma FUNÇÃO):
+    # por isso esta função é silenciosa e nunca é chamada com `> arquivo` — um filho que herde
+    # o stdout de quem chamou segura um pipe para sempre (`focusroom start | tee log` travava).
     (
+        exec > /dev/null 2>&1 < /dev/null
         cd "$APP_DIR" 2>/dev/null || exit 0
         # shellcheck disable=SC2086
         PORT="$port" HOST="$APP_HOST" $launcher "$CLI_SELF" _run "$port" >> "$LOG" 2>&1 < /dev/null &
-    )
+        wait
+    ) &
     sleep 0.4
-    pid_on_port "$port"
+    pid_on_port "$port" > /dev/null 2>&1 || true
+    return 0
 }
 
 install_health() {   # rc 0 = arquivos essenciais + Node utilizável; senão imprime o que falta
@@ -757,7 +762,7 @@ persist_enable() {   # $1=porta $2=registrar-e-subir-agora(1) | só registrar pa
             if ! systemd_enable "$port" "$now"; then persist_disable; die "$(tr_ "não consegui habilitar a unidade systemd" "could not enable the systemd unit")"; fi
             ;;
         cron)
-            if [ "$now" = 1 ]; then start_plain "$port" >/dev/null; fi
+            if [ "$now" = 1 ]; then start_plain "$port"; fi
             cron_sync "$port"
             cron_has || die "$(tr_ "a linha @reboot não foi gravada no crontab" "the @reboot line was not saved to crontab")"
             ;;
@@ -828,7 +833,7 @@ start_managed() {   # $1=porta → launchd/systemd mantêm o processo (reinicia 
             systemd_enable "$port" 1 || die "$(tr_ "não consegui iniciar a unidade systemd" "could not start the systemd unit")"
             ;;
         cron)
-            start_plain "$port" >/dev/null
+            start_plain "$port"
             cron_sync "$port"
             ;;
     esac
@@ -876,7 +881,7 @@ cmd_start() {   # $1=porta $2=persist(on|off|"") $3=force(1|0)
         elif [ "$persist" = off ] && is_managed_pid "$same"; then
             stop_instance "$same" "$port"
             persist_disable
-            start_plain "$port" >/dev/null
+            start_plain "$port"
             iamnexa_wait_http "$port" 20 || { tail_log; die "$(tr_ "o app não respondeu na porta $port" "the app did not answer on port $port")"; }
         fi
         report_started "$port"
@@ -926,7 +931,7 @@ cmd_start() {   # $1=porta $2=persist(on|off|"") $3=force(1|0)
         eff="$was_persist"
         if [ "$eff" = off ] && [ "$(persist_desired)" = on ] && persist_installed; then eff="on"; fi
     fi
-    if [ "$eff" = on ]; then start_managed "$port"; else persist_disable; start_plain "$port" >/dev/null; fi
+    if [ "$eff" = on ]; then start_managed "$port"; else persist_disable; start_plain "$port"; fi
     if iamnexa_wait_http "$port" 20; then
         printf '%s\n' "$port" > "$CFG/port"   # lembrada para o próximo `start` sem porta
         report_started "$port"
@@ -981,7 +986,7 @@ cmd_persist() {   # $1=on|off — só a persistência; quem está rodando contin
     else
         persist_disable
         if [ -n "$pid" ] && [ "$managed" = 1 ]; then
-            start_plain "$port" >/dev/null      # o supervisor parou o processo: sobe de novo, avulso
+            start_plain "$port"      # o supervisor parou o processo: sobe de novo, avulso
             iamnexa_wait_http "$port" 20 || { tail_log; die "$(tr_ "o app não voltou na porta $port" "the app did not come back on port $port")"; }
         fi
         say "$(tr_ "persist: OFF" "persist: OFF")"
@@ -1011,7 +1016,7 @@ cmd_boot() {   # $1=porta — linha @reboot do cron: sobe se não estiver no ar;
     local port="$1"
     validate_port "$port"
     if [ -n "$(pid_on_port "$port")" ]; then exit 0; fi
-    start_plain "$port" >/dev/null
+    start_plain "$port"
     if ! iamnexa_wait_http "$port" 20; then
         printf '[%s ERRO] %s\n' "$APP" "$(tr_ "boot: o app não subiu na porta $port" "boot: the app did not start on port $port")" >&2
         exit 1
