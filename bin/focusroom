@@ -1,0 +1,1267 @@
+#!/bin/bash
+# shellcheck disable=SC2329  # funções compartilhadas: quem chama é o outro script (instalador ou CLI)
+# focusroom — CLI local do Focus Room (padrão iamnexa), v261224a-pub1.
+# Instalado pelo install.sh do repositório iamnexa-us/FocusRoom (fonte única: bin/focusroom — não editar à mão).
+#
+#   focusroom                                  status (ativo/porta/persist) + ajuda
+#   focusroom start [porta] [persist-on|persist-off] [force]
+#   focusroom stop | persist-on | persist-off | update | uninstall
+#
+# Compatível com bash 3.2 (macOS). Gerado pelo kit: as funções de common.sh, state.sh e
+# instances.sh são as MESMAS do install.sh (detecção de instâncias e persistência num
+# único lugar).
+
+set -Eeuo pipefail
+
+# ---- carimbo do kit (fonte única: gen.sh — não editar à mão) ----
+APP="focusroom"
+APP_TITLE="Focus Room"
+APP_DEFAULT_PORT="4173"
+APP_REPO="iamnexa-us/FocusRoom"
+APP_VERSION="261224a-pub1"
+APP_SERVICE="ai.iamnexa.focusroom"
+APP_NODE_MIN="16"
+# common.sh — funções compartilhadas entre o install.sh e o CLI de cada app.
+# Incluído literalmente nos dois pelo gerador do kit (_installer-kit/gen.sh).
+# Compatível com bash 3.2 (padrão do macOS): sem arrays associativos, sem mapfile,
+# sem ${var,,}. Depende de variáveis definidas pelo script de entrada:
+#   APP_TITLE  — título do app (procurado no <title> da página para confirmar que o HTTP é nosso)
+#   APP_HOST   — endereço em que o servidor escuta (para a sonda HTTP)
+
+iamnexa_os() {
+    case "$(uname -s)" in
+        Darwin) printf 'darwin\n' ;;
+        Linux) printf 'linux\n' ;;
+        *) printf 'other\n' ;;
+    esac
+}
+
+iamnexa_arch() {   # x64 | arm64 | vazio (desconhecido)
+    case "$(uname -m)" in
+        x86_64 | amd64) printf 'x64\n' ;;
+        aarch64 | arm64) printf 'arm64\n' ;;
+        *) printf '\n' ;;
+    esac
+}
+
+# realpath portátil (macOS < 13 não tem readlink -f; segue symlinks até o alvo real).
+iamnexa_realpath() {
+    local p="$1" t n
+    if command -v realpath >/dev/null 2>&1 && realpath "$p" >/dev/null 2>&1; then
+        realpath "$p"
+        return 0
+    fi
+    while [ -L "$p" ]; do
+        t=$(readlink "$p") || break
+        case "$t" in
+            /*) p="$t" ;;
+            *) p="$(dirname -- "$p")/$t" ;;
+        esac
+    done
+    n=$(cd -P "$(dirname -- "$p")" 2>/dev/null && pwd -P) || n=""
+    if [ -n "$n" ]; then
+        printf '%s/%s\n' "$n" "$(basename -- "$p")"
+    else
+        printf '%s\n' "$p"
+    fi
+}
+
+# ---------------------------------------------------------------- processos
+# Nota de disciplina: com `set -e`, estas funções só podem ser chamadas dentro de
+# if/while/$(... && ...). Nunca como comando solto.
+
+iamnexa_alive() { kill -0 "$1" 2>/dev/null; }
+
+iamnexa_zombie() {   # processo já terminou, só falta o pai recolher
+    case "$(ps -p "$1" -o stat= 2>/dev/null)" in
+        Z*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+iamnexa_comm() { ps -p "$1" -o comm= 2>/dev/null | sed 's#.*/##' || true; }
+
+# Executável de um processo. No Linux, `ps -o comm` mostra o NOME DA THREAD ("MainThread" no
+# Node >= 20) — não serve para saber de que programa se trata; /proc/<pid>/exe é o executável real.
+iamnexa_exe() {
+    local e=""
+    if [ -e "/proc/$1/exe" ]; then
+        e=$(readlink "/proc/$1/exe" 2>/dev/null) || e=""
+    fi
+    if [ -n "$e" ]; then
+        printf '%s\n' "${e% (deleted)}"
+        return 0
+    fi
+    ps -p "$1" -o comm= 2>/dev/null || true
+}
+
+iamnexa_args() {
+    local out
+    out=$(ps -ww -p "$1" -o args= 2>/dev/null) || out=$(ps -p "$1" -o args= 2>/dev/null) || out=""
+    printf '%s\n' "$out"
+}
+
+iamnexa_user() { ps -p "$1" -o user= 2>/dev/null; }
+
+iamnexa_ppid() { ps -p "$1" -o ppid= 2>/dev/null | tr -d ' '; }
+
+# Pasta de trabalho de um processo (macOS: lsof; Linux: /proc/<pid>/cwd).
+iamnexa_cwd() {
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -a -p "$1" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | sed -n '1p' || true
+    elif [ -e "/proc/$1/cwd" ]; then
+        readlink "/proc/$1/cwd" 2>/dev/null
+    fi
+    return 0
+}
+
+# Mata com elegância: TERM, até 10 s, KILL, até 5 s. rc 0 = morto; 1 = não consegui.
+iamnexa_kill() {
+    local pid="$1" i
+    iamnexa_gone "$pid" && return 0
+    kill -TERM "$pid" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 50 ]; do
+        iamnexa_gone "$pid" && return 0
+        sleep 0.2
+        i=$((i + 1))
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 25 ]; do
+        iamnexa_gone "$pid" && return 0
+        sleep 0.2
+        i=$((i + 1))
+    done
+    return 1
+}
+
+iamnexa_gone() {   # não está mais rodando (morto ou zumbi)
+    ! iamnexa_alive "$1" || iamnexa_zombie "$1"
+}
+
+# ---------------------------------------------------------------- portas
+# PIDs com socket TCP em LISTEN na porta. lsof (macOS/Linux) → ss → fuser → /proc.
+iamnexa_port_pids() {
+    local port="$1" out=""
+    if command -v lsof >/dev/null 2>&1; then
+        out=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fp 2>/dev/null | sed -n 's/^p//p') || true
+    fi
+    if [ -z "$out" ] && [ "$(iamnexa_os)" = linux ]; then
+        if command -v ss >/dev/null 2>&1; then
+            out=$(ss -ltnpH "sport = :$port" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2) || true
+        fi
+        if [ -z "$out" ] && command -v fuser >/dev/null 2>&1; then
+            out=$(fuser -n tcp "$port" 2>/dev/null | tr -s '[:space:]' '\n' | grep -E '^[0-9]+$') || true
+        fi
+        if [ -z "$out" ] && [ -r /proc/net/tcp ]; then
+            out=$(iamnexa_proc_port_pids "$port") || true
+        fi
+    fi
+    printf '%s\n' "$out" | grep -E '^[0-9]+$' | sort -u || true
+}
+
+# Último recurso no Linux sem lsof/ss/fuser: /proc/net/tcp{,6} + /proc/<pid>/fd.
+iamnexa_proc_port_pids() {
+    local port="$1" hport inodes ino fd link
+    hport=$(printf '%04X' "$port" 2>/dev/null) || return 0
+    inodes=$(awk -v p=":$hport" 'NR > 1 && $2 ~ p"$" && $4 == "0A" {print $10}' /proc/net/tcp /proc/net/tcp6 2>/dev/null) || true
+    [ -n "$inodes" ] || return 0
+    for ino in $inodes; do
+        for fd in /proc/[0-9]*/fd/*; do
+            link=$(readlink "$fd" 2>/dev/null) || continue
+            if [ "$link" = "socket:[$ino]" ]; then
+                printf '%s\n' "${fd#/proc/}" | cut -d/ -f1
+                break
+            fi
+        done
+    done
+}
+
+# Porta em que um PID escuta (lsof → /proc/<pid>/environ → "?").
+iamnexa_pid_port() {
+    local pid="$1" out=""
+    if command -v lsof >/dev/null 2>&1; then
+        out=$(lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n.*:\([0-9][0-9]*\)$/\1/p' | sed -n '1p') || true
+    fi
+    if [ -z "$out" ] && [ -r "/proc/$pid/environ" ]; then
+        out=$(tr '\0' '\n' 2>/dev/null < "/proc/$pid/environ" | sed -n 's/^PORT=//p' | head -1) || true
+    fi
+    printf '%s' "${out:-?}"
+}
+
+# ---------------------------------------------------------------- HTTP
+iamnexa_http_code() {   # $1=url $2=timeout(s)
+    curl -m "${2:-3}" -s -o /dev/null -w '%{http_code}' "$1" 2>/dev/null || printf '000'
+}
+
+iamnexa_probe_host() {   # endereço alcançável para a sonda (0.0.0.0/:: viram 127.0.0.1)
+    case "$1" in
+        '' | 0.0.0.0 | :: | '[::]') printf '127.0.0.1' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# Espera GET / responder com a página do app (título conferido). rc 0 = no ar.
+iamnexa_wait_http() {   # $1=porta $2=timeout(s) $3=host
+    local port="$1" limit="${2:-15}" host i=0 body
+    host=$(iamnexa_probe_host "${3:-$APP_HOST}")
+    while [ "$i" -lt $((limit * 4)) ]; do
+        body=$(curl -m 2 -fsS "http://$host:$port/" 2>/dev/null) || true
+        if [ -n "$body" ] && printf '%s' "$body" | grep -qiF "<title>$APP_TITLE"; then
+            return 0
+        fi
+        sleep 0.25
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------- várias
+iamnexa_ver_ge() {   # rc 0 se $1 >= $2 (versões com pontos; "v24.13.1" também serve)
+    local a="$1" b="$2" i n ai bi
+    local pa=() pb=()
+    IFS=. read -r -a pa <<< "${a#v}"
+    IFS=. read -r -a pb <<< "${b#v}"
+    n=${#pa[@]}
+    [ "${#pb[@]}" -le "$n" ] || n=${#pb[@]}
+    for ((i = 0; i < n; i++)); do
+        ai=${pa[$i]:-0}
+        bi=${pb[$i]:-0}
+        ai=${ai%%[!0-9]*}
+        bi=${bi%%[!0-9]*}
+        ai=${ai##*[!0-9]}
+        bi=${bi##*[!0-9]}
+        : "${ai:=0}" "${bi:=0}"
+        if [ "$ai" -gt "$bi" ]; then return 0; fi
+        if [ "$ai" -lt "$bi" ]; then return 1; fi
+    done
+    return 0
+}
+
+iamnexa_sha256() {   # $1=arquivo
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" 2>/dev/null | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 -r "$1" 2>/dev/null | awk '{print $1}'
+    else
+        printf '\n'
+    fi
+}
+
+# Lock de instância única por mkdir (flock não existe no macOS). Detecta lock
+# órfão (dono morto). $IAMNEXA_LOCK_DIR é definido pelo script de entrada.
+iamnexa_lock_acquire() {   # $1=espera máx (s)
+    local waited=0 owner
+    while ! mkdir "$IAMNEXA_LOCK_DIR" 2>/dev/null; do
+        owner=$(cat "$IAMNEXA_LOCK_DIR/pid" 2>/dev/null) || owner=""
+        if [ -z "$owner" ] || iamnexa_gone "$owner"; then
+            rm -rf "$IAMNEXA_LOCK_DIR" 2>/dev/null || true
+            continue
+        fi
+        if [ "$waited" -ge "${1:-30}" ]; then return 1; fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    printf '%s\n' "$$" > "$IAMNEXA_LOCK_DIR/pid"
+    return 0
+}
+
+iamnexa_lock_release() { rm -rf "$IAMNEXA_LOCK_DIR" 2>/dev/null || true; }
+
+# Valor entre aspas simples, seguro para um arquivo .env lido pelo bash (caminhos com espaços).
+# Valor entre aspas simples, seguro para um arquivo .env lido pelo bash (caminhos com espaços
+# ou apóstrofos). A substituição fica fora de aspas duplas de propósito: dentro delas o bash
+# não processa o \' do replacement e o resultado quebra.
+iamnexa_sh_quote() {
+    local s=${1//\'/\'\\\'\'}
+    printf "'%s'" "$s"
+}
+
+iamnexa_xml_escape() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
+
+# ============================================================ caminhos e idioma (compartilhados)
+# Tudo é relativo a $PREFIX ($HOME real; <APP>_INSTALL_ROOT realoca para testes/sandbox).
+APP_UC=$(printf '%s' "$APP" | tr '[:lower:]' '[:upper:]')
+
+env_opt() {   # $1=sufixo → valor de $<APP>_SUFIXO (ex.: FOCUSROOM_STATE_DIR), vazio se não definido
+    local n="${APP_UC}_$1"
+    printf '%s' "${!n:-}"
+}
+
+# Onde o servidor escuta: 127.0.0.1 por padrão (app pessoal, sem login). Override:
+# <APP>_HOST=0.0.0.0 — ou HOST=, desde que pareça um endereço IP/localhost (alguns shells
+# exportam HOST com o nome da máquina, e isso não pode virar endereço de escuta).
+APP_HOST="${APP_HOST:-127.0.0.1}"
+_h="$(env_opt HOST)"
+if [ -z "$_h" ]; then _h="${HOST:-}"; fi
+case "$_h" in
+    '' | *[!0-9a-fA-F.:*]) ;;   # vazio, ou com caractere que não forma endereço: ignora
+    *) APP_HOST="$_h" ;;
+esac
+if [ "$_h" = localhost ]; then APP_HOST="localhost"; fi
+unset _h
+
+lang_init() {
+    local l
+    l="$(env_opt LANG)"
+    if [ -z "$l" ]; then
+        l="${LC_ALL:-${LC_MESSAGES:-${LANG:-en}}}"
+        case "$l" in
+            pt* | PT*) l=pt ;;
+            *) l=en ;;
+        esac
+    fi
+    case "$l" in
+        pt | pt* | PT*) CLI_LANG=pt ;;
+        *) CLI_LANG=en ;;
+    esac
+}
+
+tr_() {   # $1=pt-BR $2=en-US
+    if [ "$CLI_LANG" = pt ]; then printf '%s' "$1"; else printf '%s' "$2"; fi
+}
+
+lang_init
+
+PREFIX="$(env_opt INSTALL_ROOT)"
+[ -n "$PREFIX" ] || PREFIX="$HOME"
+# Caminho FÍSICO (sem symlinks): lsof, launchd e /proc reportam caminhos canônicos — comparar
+# /var/folders/… com /private/var/folders/… fazia uma instância nossa não ser reconhecida.
+if [ -d "$PREFIX" ]; then
+    _p=$(cd -P "$PREFIX" 2>/dev/null && pwd -P) && PREFIX="$_p"
+fi
+unset _p
+SELF="$(iamnexa_realpath "$0")"
+CFG="$(env_opt STATE_DIR)"
+if [ -n "$CFG" ] && [ -d "$CFG" ]; then
+    _c=$(cd -P "$CFG" 2>/dev/null && pwd -P) && CFG="$_c"
+fi
+unset _c
+[ -n "$CFG" ] || CFG="$PREFIX/.config/$APP"
+LOG="$CFG/logs/$APP.log"
+IAMNEXA_LOCK_DIR="$CFG/lock"
+mkdir -p "$CFG/run" "$CFG/logs" 2>/dev/null || true
+
+# Variáveis gravadas pelo instalador (onde o app está, qual Node usar).
+APP_DIR_FROM_ENV=0
+if [ -r "$CFG/env" ]; then
+    # shellcheck source=/dev/null
+    . "$CFG/env"
+    [ -n "${APP_DIR:-}" ] && APP_DIR_FROM_ENV=1
+fi
+TOOLS_DIR="$(env_opt TOOLS_DIR)"
+[ -n "$TOOLS_DIR" ] || TOOLS_DIR="$PREFIX/tools"
+BIN_DIR="$(env_opt BIN_DIR)"
+[ -n "$BIN_DIR" ] || BIN_DIR="$PREFIX/.local/bin"
+BIN_LINK="$BIN_DIR/$APP"
+if [ -n "$(env_opt APP_DIR)" ]; then
+    APP_DIR="$(env_opt APP_DIR)"
+elif [ "$APP_DIR_FROM_ENV" = 0 ]; then
+    APP_DIR="$TOOLS_DIR/$APP"
+fi
+NODE="${NODE:-node}"
+NODE_BASENAME=${NODE##*/}
+# REF = branch de onde o CLI lê VERSION/install.sh (testes apontam para outra branch).
+REF="$(env_opt REF)"
+[ -n "$REF" ] || REF="main"
+RAW_BASE="$(env_opt RAW_BASE)"
+[ -n "$RAW_BASE" ] || RAW_BASE="https://raw.githubusercontent.com/$APP_REPO/$REF"
+# Em sandbox (PREFIX ≠ HOME) o serviço ganha sufixo: os testes nunca tocam uma instalação real.
+if [ "$PREFIX" = "$HOME" ]; then
+    SERVICE_ID="$APP_SERVICE"
+else
+    SERVICE_ID="$APP_SERVICE.sb$(printf '%s' "$PREFIX" | cksum | cut -d' ' -f1)"
+fi
+
+# ============================================================ instâncias (compartilhado)
+# CLI_SELF = caminho do CLI usado para subir processos (o instalador aponta para o
+# bin/$APP recém-instalado; o CLI, para si mesmo). die/warn são definidos pelo script de entrada.
+
+# "Nosso" = processo cujo EXECUTÁVEL é o Node gravado no env E cuja linha de comando termina em
+# <APP_DIR>/server.mjs (ou é um `node server.mjs` disparado de dentro da pasta do app). Um
+# grep/tail/editor que cite o caminho não conta (o executável não é o Node) — lição do
+# pinokiocontrol: substring sozinha já derrubou processos alheios no stop.
+is_our_pid() {
+    local pid="$1" exe args
+    iamnexa_gone "$pid" && return 1
+    exe=$(iamnexa_exe "$pid")
+    [ "${exe##*/}" = "$NODE_BASENAME" ] || return 1
+    args=$(iamnexa_args "$pid")
+    case "$args" in
+        *"$APP_DIR/server.mjs") return 0 ;;
+        *" server.mjs" | server.mjs)
+            if [ "$(iamnexa_cwd "$pid")" = "$APP_DIR" ]; then return 0; fi
+            ;;
+    esac
+    return 1
+}
+
+our_instances() {   # linhas "pid porta" (porta "?" quando não dá para saber)
+    local f pid port found="" have=" " scan pid2
+    for f in "$CFG"/run/*.pid; do
+        [ -e "$f" ] || continue
+        pid=$(tr -d '[:space:]' 2>/dev/null < "$f") || pid=""
+        port=${f##*/}
+        port=${port%.pid}
+        if [ -n "$pid" ] && is_our_pid "$pid"; then
+            found="${found}${pid} ${port}"$'\n'
+            have="$have$pid "
+        else
+            rm -f "$f" 2>/dev/null || true
+        fi
+    done
+    # Varredura de segurança: instâncias iniciadas fora do CLI (ex.: `node server.mjs` na mão).
+    # Candidatos = quem tem "server.mjs" no fim da linha de comando; is_our_pid decide.
+    scan=$(ps -ax -o pid=,args= 2>/dev/null | awk '/server\.mjs[[:space:]]*$/ { print $1 }') || scan=""
+    for pid2 in $scan; do
+        case "$have" in *" $pid2 "*) continue ;; esac
+        if is_our_pid "$pid2"; then
+            found="${found}${pid2} $(iamnexa_pid_port "$pid2")"$'\n'
+            have="$have$pid2 "
+        fi
+    done
+    printf '%s' "$found" | grep -E '^[0-9]+ [0-9?]+$' || true
+    return 0
+}
+
+pid_on_port() {   # $1=porta → pid da NOSSA instância nessa porta (vazio se nenhuma)
+    local pid port
+    while read -r pid port; do
+        [ "$port" = "$1" ] && { printf '%s' "$pid"; return 0; }
+    done <<< "$(our_instances)"
+    return 0
+}
+
+stop_instance() {   # $1=pid $2=porta → rc 0 quando o processo morreu
+    iamnexa_kill "$1" || return 1
+    [ "$2" = "?" ] || rm -f "$CFG/run/$2.pid" 2>/dev/null || true
+    return 0
+}
+
+foreign_on_port() {   # $1=porta → pids que NÃO são nossos e escutam nela (um por linha)
+    local pid
+    iamnexa_port_pids "$1" | while read -r pid; do
+        [ -n "$pid" ] || continue
+        is_our_pid "$pid" || printf '%s\n' "$pid"
+    done
+}
+
+describe_pid() {   # $1=pid → "nome (pid N, dono U): comando"
+    local u e a
+    u=$(iamnexa_user "$1")
+    e=$(iamnexa_exe "$1")
+    a=$(iamnexa_args "$1")
+    printf '%s (pid %s, %s %s): %s' "${e##*/}" "$1" "$(tr_ "dono" "owner")" "${u:-?}" "${a:-?}"
+}
+
+wait_no_instances() {   # $1=timeout(s)
+    local i=0
+    while [ "$i" -lt $((${1:-15} * 4)) ]; do
+        [ -z "$(our_instances)" ] && return 0
+        sleep 0.25
+        i=$((i + 1))
+    done
+    return 1
+}
+
+start_plain() {   # $1=porta → processo avulso (sem supervisor), devolvido por um "ceifador" silencioso
+    local port="$1" launcher="nohup"
+    command -v setsid >/dev/null 2>&1 && launcher="setsid nohup"
+    # O ceifador (subshell em background) espera o servidor para recolhê-lo quando ele morrer —
+    # sem processo zumbi onde o PID 1 não é um init (containers). Ele troca os três descritores
+    # por `exec` (cópia definitiva, sem o fd alto que o bash guarda ao redirecionar uma FUNÇÃO):
+    # por isso esta função é silenciosa e nunca é chamada com `> arquivo` — um filho que herde
+    # o stdout de quem chamou segura um pipe para sempre (`focusroom start | tee log` travava).
+    (
+        exec > /dev/null 2>&1 < /dev/null
+        cd "$APP_DIR" 2>/dev/null || exit 0
+        # shellcheck disable=SC2086
+        PORT="$port" HOST="$APP_HOST" $launcher "$CLI_SELF" _run "$port" >> "$LOG" 2>&1 < /dev/null &
+        wait
+    ) &
+    sleep 0.4
+    pid_on_port "$port" > /dev/null 2>&1 || true
+    return 0
+}
+
+install_health() {   # rc 0 = arquivos essenciais + Node utilizável; senão imprime o que falta
+    local f v missing=""
+    for f in index.html server.mjs package.json js/main.js "bin/$APP" VERSION; do
+        [ -s "$APP_DIR/$f" ] || missing="$missing $f"
+    done
+    if ! { command -v "$NODE" >/dev/null 2>&1 || [ -x "$NODE" ]; }; then
+        missing="$missing node($NODE)"
+    elif ! v=$("$NODE" -e 'process.stdout.write(process.versions.node)' 2>/dev/null) || ! iamnexa_ver_ge "$v" "$APP_NODE_MIN"; then
+        missing="$missing node>=v$APP_NODE_MIN($NODE)"
+    fi
+    if [ -n "$missing" ]; then printf '%s' "$missing"; return 1; fi
+    return 0
+}
+
+# ============================================================ persistência
+# launchd (macOS) · systemd --user (Linux) · cron @reboot (Linux sem systemd).
+# Toda mudança limpa TODOS os backends antes de registrar no escolhido — o backend
+# disponível pode mudar entre duas execuções (ex.: systemd ausente numa sessão SSH).
+
+launchd_domain() { printf 'gui/%s' "$(id -u)"; }
+launchd_plist() { printf '%s/Library/LaunchAgents/%s.plist' "$PREFIX" "$SERVICE_ID"; }
+launchd_loaded() { launchctl print "$(launchd_domain)/$SERVICE_ID" >/dev/null 2>&1; }
+launchd_pid() {
+    launchctl print "$(launchd_domain)/$SERVICE_ID" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9]*\)$/\1/p' | sed -n '1p' || true
+}
+
+launchd_write() {   # $1=porta
+    local port="$1" pl tmp log eself edir ehost elang eroot ecfg
+    pl="$(launchd_plist)"
+    tmp="$pl.tmp.$$"
+    log="$CFG/logs/$APP.log"
+    mkdir -p "$(dirname "$pl")" 2>/dev/null || return 1
+    eself=$(printf '%s' "$CLI_SELF" | iamnexa_xml_escape)
+    edir=$(printf '%s' "$APP_DIR" | iamnexa_xml_escape)
+    ehost=$(printf '%s' "$APP_HOST" | iamnexa_xml_escape)
+    elang=$(printf '%s' "${LANG:-en_US.UTF-8}" | iamnexa_xml_escape)
+    # O launchd NÃO herda o ambiente do shell: os caminhos efetivos (sandbox, pastas
+    # customizadas) vão no plist para o _run resolver exatamente os mesmos do CLI.
+    eroot=$(printf '%s' "$PREFIX" | iamnexa_xml_escape)
+    ecfg=$(printf '%s' "$CFG" | iamnexa_xml_escape)
+    cat > "$tmp" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$SERVICE_ID</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$eself</string>
+        <string>_run</string>
+        <string>$port</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>$edir</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOST</key>
+        <string>$ehost</string>
+        <key>LANG</key>
+        <string>$elang</string>
+        <key>${APP_UC}_INSTALL_ROOT</key>
+        <string>$eroot</string>
+        <key>${APP_UC}_STATE_DIR</key>
+        <string>$ecfg</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+    <key>StandardOutPath</key>
+    <string>$(printf '%s' "$log" | iamnexa_xml_escape)</string>
+    <key>StandardErrorPath</key>
+    <string>$(printf '%s' "$log" | iamnexa_xml_escape)</string>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>
+EOF
+    if command -v plutil >/dev/null 2>&1; then
+        plutil -lint "$tmp" >/dev/null 2>&1 || { rm -f "$tmp"; return 1; }
+    fi
+    chmod 644 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$pl"
+}
+
+launchd_load() {
+    local i
+    for i in 1 2 3 4; do
+        if launchctl bootstrap "$(launchd_domain)" "$(launchd_plist)" 2>/dev/null; then return 0; fi
+        launchd_loaded && return 0
+        launchctl enable "$(launchd_domain)/$SERVICE_ID" 2>/dev/null || true
+        # bootout → bootstrap imediato do mesmo serviço falha com "Input/output error" no macOS: esperar e repetir.
+        sleep "$i"
+    done
+    launchctl load -w "$(launchd_plist)" 2>/dev/null || return 1
+    return 0
+}
+
+launchd_unload() {
+    launchctl bootout "$(launchd_domain)/$SERVICE_ID" 2>/dev/null || launchctl unload -w "$(launchd_plist)" 2>/dev/null || true
+    return 0
+}
+
+systemd_unit() { printf '%s/.config/systemd/user/%s.service' "$PREFIX" "$SERVICE_ID"; }
+systemd_unit_real() { printf '%s/.config/systemd/user/%s.service' "$HOME" "$SERVICE_ID"; }
+
+systemd_available() {
+    command -v systemctl >/dev/null 2>&1 || return 1
+    if ! systemctl --user show-environment >/dev/null 2>&1; then
+        # sessão SSH sem pam_systemd: sem XDG_RUNTIME_DIR o bus do usuário não é encontrado
+        if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
+            XDG_RUNTIME_DIR="/run/user/$(id -u)"
+            export XDG_RUNTIME_DIR
+        fi
+        systemctl --user show-environment >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+systemd_active() {
+    command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "$SERVICE_ID.service" 2>/dev/null
+}
+
+systemd_main_pid() {
+    systemctl --user show -p MainPID --value "$SERVICE_ID.service" 2>/dev/null || true
+}
+
+systemd_write() {   # $1=porta
+    local port="$1" unit
+    port="$1"
+    unit="$(systemd_unit)"
+    mkdir -p "$(dirname "$unit")" 2>/dev/null || return 1
+    cat > "$unit.tmp.$$" <<EOF
+[Unit]
+Description=$APP_TITLE ($APP) — iamnexa
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=$CLI_SELF _run $port
+WorkingDirectory=$APP_DIR
+Environment=HOST=$APP_HOST
+# o systemd não herda o ambiente do shell: caminhos efetivos explícitos (sandbox/pastas customizadas)
+Environment="${APP_UC}_INSTALL_ROOT=$PREFIX"
+Environment="${APP_UC}_STATE_DIR=$CFG"
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+    mv -f "$unit.tmp.$$" "$unit"
+}
+
+systemd_enable() {   # $1=porta $2=subir-agora(1|0)
+    if [ "$(systemd_unit)" != "$(systemd_unit_real)" ] && [ ! -e "$(systemd_unit_real)" ]; then
+        # unidade fora do caminho padrão (sandbox): registra o link para o gerenciador enxergar
+        systemctl --user link "$(systemd_unit)" >/dev/null 2>&1 || true
+    fi
+    systemctl --user daemon-reload || return 1
+    if [ "$2" = 1 ]; then
+        systemctl --user enable --now "$SERVICE_ID.service" >/dev/null 2>&1 || systemctl --user restart "$SERVICE_ID.service" || return 1
+    else
+        systemctl --user enable "$SERVICE_ID.service" >/dev/null 2>&1 || return 1
+    fi
+    if command -v loginctl >/dev/null 2>&1 && ! loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -qx 'Linger=yes'; then
+        if ! loginctl enable-linger "$(id -un)" >/dev/null 2>&1; then
+            warn "$(tr_ "linger do systemd não habilitado: o app sobe no login, não no boot" "systemd linger not enabled: the app starts at login, not at boot")"
+        fi
+    fi
+    return 0
+}
+
+systemd_disable() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    systemctl --user disable --now "$SERVICE_ID.service" >/dev/null 2>&1 || systemctl --user stop "$SERVICE_ID.service" >/dev/null 2>&1 || true
+    rm -f "$(systemd_unit)" "$(systemd_unit_real)" 2>/dev/null || true
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    return 0
+}
+
+cron_marker() { printf 'iamnexa:%s' "$SERVICE_ID"; }
+cron_entry() {   # $1=porta — leva os caminhos efetivos: o cron não herda o ambiente do shell
+    printf "@reboot sleep 20 && %s=%s %s=%s %s _boot %s >>%s/logs/boot.log 2>&1 # %s" \
+        "${APP_UC}_INSTALL_ROOT" "$(iamnexa_sh_quote "$PREFIX")" "${APP_UC}_STATE_DIR" "$(iamnexa_sh_quote "$CFG")" \
+        "$(iamnexa_sh_quote "$CLI_SELF")" "$1" "$CFG" "$(cron_marker)"
+}
+cron_has() {
+    crontab -l 2>/dev/null | grep -qF "$(cron_marker)"
+}
+cron_sync() {   # $1=porta ("": remove a nossa linha, preservando as demais)
+    local cur=""
+    cur=$(crontab -l 2>/dev/null | grep -vF "$(cron_marker)") || true
+    if [ -n "$1" ]; then
+        cur="$cur"$'\n'"$(cron_entry "$1")"
+    fi
+    printf '%s\n' "$cur" | sed '/^[[:space:]]*$/d' | crontab - 2>/dev/null
+}
+
+persist_backend() {
+    case "$(iamnexa_os)" in
+        darwin) printf 'launchd\n' ;;
+        linux)
+            if systemd_available; then printf 'systemd\n'
+            elif command -v crontab >/dev/null 2>&1 && command -v pgrep >/dev/null 2>&1 && { pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1; }; then printf 'cron\n'
+            else printf 'none\n'
+            fi ;;
+        *) printf 'none\n' ;;
+    esac
+}
+
+persist_desired() {   # on | off (o que o usuário pediu)
+    local v
+    v=$(tr -d '[:space:]' 2>/dev/null < "$CFG/persist") || v=""
+    case "$v" in on) printf 'on\n' ;; *) printf 'off\n' ;; esac
+}
+
+persist_installed() {   # rc 0 = há registro de autostart em qualquer backend
+    if [ -f "$(launchd_plist)" ] || launchd_loaded; then return 0; fi
+    if [ -f "$(systemd_unit)" ] || [ -f "$(systemd_unit_real)" ]; then return 0; fi
+    if command -v crontab >/dev/null 2>&1 && cron_has; then return 0; fi
+    return 1
+}
+
+managed_loaded() {   # rc 0 = há um supervisor (launchd/systemd) ativo agora
+    case "$(iamnexa_os)" in
+        darwin) launchd_loaded ;;
+        linux) systemd_active ;;
+        *) return 1 ;;
+    esac
+}
+
+is_managed_pid() {   # $1=pid → é o processo que o supervisor está mantendo
+    case "$(iamnexa_os)" in
+        darwin) launchd_loaded && [ "$(launchd_pid)" = "$1" ] ;;
+        linux) [ "$(systemd_main_pid)" = "$1" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+persist_clean_all() {   # remove o registro de TODOS os backends (e para a instância supervisionada)
+    if [ "$(iamnexa_os)" = darwin ]; then launchd_unload; fi
+    rm -f "$(launchd_plist)" 2>/dev/null || true
+    if [ "$(iamnexa_os)" = linux ]; then systemd_disable; fi
+    if command -v crontab >/dev/null 2>&1 && cron_has; then cron_sync ""; fi
+    return 0
+}
+
+persist_enable() {   # $1=porta $2=registrar-e-subir-agora(1) | só registrar para o próximo boot (0)
+    local port="$1" now="${2:-1}" backend
+    backend=$(persist_backend)
+    if [ "$backend" = none ]; then
+        die "$(tr_ "persistência indisponível neste sistema (sem launchd, systemd de usuário ou cron)" "persistence unavailable on this system (no launchd, user systemd or cron)")"
+    fi
+    persist_clean_all
+    printf 'on\n' > "$CFG/persist"
+    printf '%s\n' "$port" > "$CFG/port"
+    case "$backend" in
+        launchd)
+            if ! launchd_write "$port"; then persist_disable; die "$(tr_ "não consegui gravar o LaunchAgent" "could not write the LaunchAgent")"; fi
+            if [ "$now" = 1 ] && ! launchd_load; then
+                persist_disable   # nunca deixa um serviço em laço de crash
+                die "$(tr_ "não consegui carregar o LaunchAgent (launchctl)" "could not load the LaunchAgent (launchctl)")"
+            fi
+            ;;
+        systemd)
+            if ! systemd_write "$port"; then persist_disable; die "$(tr_ "não consegui gravar a unidade systemd" "could not write the systemd unit")"; fi
+            if ! systemd_enable "$port" "$now"; then persist_disable; die "$(tr_ "não consegui habilitar a unidade systemd" "could not enable the systemd unit")"; fi
+            ;;
+        cron)
+            if [ "$now" = 1 ]; then start_plain "$port"; fi
+            cron_sync "$port"
+            cron_has || die "$(tr_ "a linha @reboot não foi gravada no crontab" "the @reboot line was not saved to crontab")"
+            ;;
+    esac
+    return 0
+}
+
+persist_disable() {
+    persist_clean_all
+    printf 'off\n' > "$CFG/persist"
+    return 0
+}
+
+persist_label() {   # ON (backend) · OFF · * = divergente (registro ≠ pedido)
+    local backend
+    backend=$(persist_backend)
+    if persist_installed; then
+        if [ "$(persist_desired)" = on ]; then printf 'ON (%s)' "$backend"; else printf 'ON* (%s)' "$backend"; fi
+    else
+        if [ "$(persist_desired)" = on ]; then printf 'OFF*'; else printf 'OFF'; fi
+    fi
+}
+
+# ============================================================ CLI
+CLI_SELF="$SELF"
+# Sem env gravado (pasta de estado apagada), o CLI ainda se localiza: ele mora em
+# <APP_DIR>/bin/<app>, então a pasta do app é a de cima.
+if [ "$APP_DIR_FROM_ENV" = 0 ] && [ -z "$(env_opt APP_DIR)" ] && [ -f "$(dirname -- "$SELF")/../server.mjs" ]; then
+    APP_DIR="$(cd "$(dirname -- "$SELF")/.." 2>/dev/null && pwd -P)"
+fi
+
+say() { printf '[%s] %s\n' "$APP" "$*"; }
+warn() {
+    printf '[%s AVISO] %s\n' "$APP" "$*" >&2
+    WARNINGS="${WARNINGS:+$WARNINGS; }$*"
+}
+die() {   # $1=mensagem $2=rc (padrão 1)
+    REPORTED=1
+    printf '[%s ERRO] %s\n' "$APP" "$1" >&2
+    exit "${2:-1}"
+}
+WARNINGS=""
+REPORTED=0   # die() marca que o erro já foi explicado ao usuário
+on_exit() {
+    # Saiu com erro sem ninguém explicar? (um comando que escapou do set -e) — nunca em silêncio.
+    local rc=$?
+    iamnexa_lock_release
+    if [ "$rc" != 0 ] && [ "$REPORTED" = 0 ]; then
+        printf '[%s ERRO] %s\n' "$APP" "$(tr_ "falha interna (rc=$rc) — nada mais foi alterado. Se persistir: rode o install.sh de novo e abra uma issue em $APP_REPO" "internal failure (rc=$rc) — nothing else was changed. If it persists: run install.sh again and open an issue at $APP_REPO")" >&2
+    fi
+}
+trap on_exit EXIT
+
+lock_or_die() {
+    iamnexa_lock_acquire 30 || die "$(tr_ "outra operação do $APP está em andamento" "another $APP operation is in progress")"
+}
+
+start_managed() {   # $1=porta → launchd/systemd mantêm o processo (reinicia se cair)
+    local port="$1"
+    case "$(persist_backend)" in
+        launchd)
+            launchd_write "$port" || die "$(tr_ "não consegui gravar o LaunchAgent" "could not write the LaunchAgent")"
+            launchd_unload
+            launchd_load || die "$(tr_ "não consegui carregar o LaunchAgent (launchctl)" "could not load the LaunchAgent (launchctl)")"
+            ;;
+        systemd)
+            systemd_write "$port" || die "$(tr_ "não consegui gravar a unidade systemd" "could not write the systemd unit")"
+            systemd_enable "$port" 1 || die "$(tr_ "não consegui iniciar a unidade systemd" "could not start the systemd unit")"
+            ;;
+        cron)
+            start_plain "$port"
+            cron_sync "$port"
+            ;;
+    esac
+    printf 'on\n' > "$CFG/persist"
+    printf '%s\n' "$port" > "$CFG/port"
+}
+
+tail_log() {
+    if [ -r "$LOG" ]; then
+        printf '%s\n' "$(tr_ "--- últimas linhas de $LOG ---" "--- last lines of $LOG ---")" >&2
+        tail -n 12 "$LOG" >&2 || true
+    fi
+}
+
+report_started() {   # $1=porta
+    local pid port="$1" probe
+    pid=$(pid_on_port "$port")
+    probe=$(iamnexa_probe_host "$APP_HOST")
+    say "$(tr_ "iniciado na porta $port (pid ${pid:-?}) → http://$probe:$port" "started on port $port (pid ${pid:-?}) → http://$probe:$port")"
+    say "$(tr_ "persist: $(persist_label)" "persist: $(persist_label)")"
+    return 0
+}
+
+cmd_start() {   # $1=porta $2=persist(on|off|"") $3=force(1|0)
+    local port="$1" persist="$2" force="$3"
+    local pid port2 same="" others="" foreign="" fp was_persist="off" eff list
+    validate_port "$port"
+    lock_or_die
+
+    while read -r pid port2; do
+        [ -n "$pid" ] || continue
+        if [ "$port2" = "$port" ]; then same="$pid"; else others="${others}${pid} ${port2}"$'\n'; fi
+    done <<< "$(our_instances)"
+
+    # 1) Já está na porta pedida e sem force: não reinicia; só ajusta o que foi pedido.
+    if [ -n "$same" ] && [ "$force" != 1 ]; then
+        while read -r pid port2; do
+            [ -n "$pid" ] || continue
+            stop_instance "$pid" "$port2" && say "$(tr_ "instância da porta $port2 encerrada (pid $pid) — fica só a da porta $port" "instance on port $port2 stopped (pid $pid) — only the one on port $port remains")"
+        done <<< "$others"
+        if [ "$persist" = on ] && ! is_managed_pid "$same"; then
+            stop_instance "$same" "$port"
+            start_managed "$port"
+            iamnexa_wait_http "$port" 20 || { tail_log; die "$(tr_ "o app não respondeu na porta $port após virar persistente" "the app did not answer on port $port after becoming persistent")"; }
+        elif [ "$persist" = off ] && is_managed_pid "$same"; then
+            stop_instance "$same" "$port"
+            persist_disable
+            start_plain "$port"
+            iamnexa_wait_http "$port" 20 || { tail_log; die "$(tr_ "o app não respondeu na porta $port" "the app did not answer on port $port")"; }
+        fi
+        report_started "$port"
+        say "$(tr_ "já estava rodando na porta $port — nada reiniciado" "already running on port $port — nothing restarted")"
+        return 0
+    fi
+
+    # 2) Porta pedida ocupada por OUTRO app: sem force, nada é encerrado nem iniciado.
+    foreign=$(foreign_on_port "$port")
+    if [ -n "$foreign" ] && [ "$force" != 1 ]; then
+        while read -r fp; do
+            [ -n "$fp" ] || continue
+            warn "$(tr_ "porta $port em uso por outro processo — $(describe_pid "$fp")" "port $port is in use by another process — $(describe_pid "$fp")")"
+        done <<< "$foreign"
+        if [ -n "$others$same" ]; then
+            warn "$(tr_ "nada foi encerrado: a instância atual foi mantida. Para ocupar a porta: $APP start $port force" "nothing was stopped: the current instance was kept. To take the port: $APP start $port force")"
+        fi
+        die "$(tr_ "não iniciado: porta $port ocupada" "not started: port $port is busy")" 3
+    fi
+
+    # 3) Daqui em diante o estado atual muda. Primeiro o supervisor sai de cena — um
+    #    processo morto pelo launchd/systemd volta sozinho (KeepAlive) e brigaria pela porta.
+    if managed_loaded; then was_persist="on"; persist_disable; fi
+    list="$others"
+    if [ -n "$same" ]; then list="${list}${same} ${port}"$'\n'; fi
+    while read -r pid port2; do
+        [ -n "$pid" ] || continue
+        stop_instance "$pid" "$port2" && say "$(tr_ "instância da porta $port2 encerrada (pid $pid)" "instance on port $port2 stopped (pid $pid)")"
+    done <<< "$list"
+
+    # 4) force: derruba quem ocupa a porta (nosso ou de outro app).
+    if [ "$force" = 1 ]; then
+        while read -r fp; do
+            [ -n "$fp" ] || continue
+            if iamnexa_kill "$fp"; then
+                say "$(tr_ "porta $port: processo derrubado (pid $fp)" "port $port: process killed (pid $fp)")"
+            else
+                die "$(tr_ "não consegui derrubar o pid $fp (sem permissão?)" "could not kill pid $fp (no permission?)")"
+            fi
+        done <<< "$(foreign_on_port "$port")"
+    fi
+
+    # 5) Sobe. Persistência efetiva: a flag pedida; sem flag, a que já valia — supervisor ativo
+    #    OU registro de autostart deixado por um `persist-on` (o usuário pediu que volte).
+    eff="$persist"
+    if [ -z "$eff" ]; then
+        eff="$was_persist"
+        if [ "$eff" = off ] && [ "$(persist_desired)" = on ] && persist_installed; then eff="on"; fi
+    fi
+    if [ "$eff" = on ]; then start_managed "$port"; else persist_disable; start_plain "$port"; fi
+    if iamnexa_wait_http "$port" 20; then
+        printf '%s\n' "$port" > "$CFG/port"   # lembrada para o próximo `start` sem porta
+        report_started "$port"
+        return 0
+    fi
+    tail_log
+    if [ "$eff" = on ]; then persist_disable; fi   # não deixa um serviço em laço de crash
+    die "$(tr_ "o app NÃO respondeu na porta $port" "the app did NOT answer on port $port")"
+}
+
+cmd_stop() {
+    local pid port last=""
+    lock_or_die
+    if [ -f "$CFG/port" ]; then last=$(tr -d '[:space:]' < "$CFG/port") || last=""; fi
+    persist_disable
+    while read -r pid port; do
+        [ -n "$pid" ] || continue
+        stop_instance "$pid" "$port" && say "$(tr_ "instância da porta $port encerrada (pid $pid)" "instance on port $port stopped (pid $pid)")"
+    done <<< "$(our_instances)"
+    if ! wait_no_instances 15; then
+        die "$(tr_ "algum processo do $APP não encerrou" "some $APP process did not stop")"
+    fi
+    say "$(tr_ "$APP parado · persist: OFF" "$APP stopped · persist: OFF")"
+    if [ -n "$last" ]; then
+        say "$(tr_ "para voltar sozinho depois de reiniciar: $APP start $last persist-on" "to come back by itself after a reboot: $APP start $last persist-on")"
+    fi
+}
+
+cmd_persist() {   # $1=on|off — só a persistência; quem está rodando continua rodando (na mesma porta)
+    local want="$1" port="" pid="" managed=1
+    lock_or_die
+    port=$(our_instances | head -1 | awk '{print $2}')
+    if [ -z "$port" ] || [ "$port" = "?" ]; then
+        port=$(tr -d '[:space:]' 2>/dev/null < "$CFG/port") || port=""
+    fi
+    [ -n "$port" ] || port="$APP_DEFAULT_PORT"
+    pid=$(pid_on_port "$port")
+    if [ -n "$pid" ]; then managed=0; is_managed_pid "$pid" && managed=1; fi
+    if [ "$want" = on ]; then
+        if [ -n "$pid" ] && [ "$managed" = 0 ]; then
+            stop_instance "$pid" "$port"       # avulso → vira supervisionado (mesma porta)
+            persist_enable "$port" 1
+            if ! iamnexa_wait_http "$port" 20; then
+                tail_log
+                persist_disable
+                die "$(tr_ "o app não voltou na porta $port" "the app did not come back on port $port")"
+            fi
+        else
+            persist_enable "$port" 0            # parado (ou já supervisionado): só garante o registro
+        fi
+        say "$(tr_ "persist: ON — $APP volta sozinho no próximo boot (porta $port)" "persist: ON — $APP comes back by itself on next boot (port $port)")"
+    else
+        persist_disable
+        if [ -n "$pid" ] && [ "$managed" = 1 ]; then
+            start_plain "$port"      # o supervisor parou o processo: sobe de novo, avulso
+            iamnexa_wait_http "$port" 20 || { tail_log; die "$(tr_ "o app não voltou na porta $port" "the app did not come back on port $port")"; }
+        fi
+        say "$(tr_ "persist: OFF" "persist: OFF")"
+    fi
+}
+
+# ============================================================ interno (launchd/systemd/cron)
+cmd_run() {   # $1=porta — launcher: registra o pid e troca-se pelo Node (o pid não muda)
+    local port="$1"
+    validate_port "$port"
+    if ! { command -v "$NODE" >/dev/null 2>&1 || [ -x "$NODE" ]; }; then
+        printf '[%s ERRO] %s\n' "$APP" "$(tr_ "Node não encontrado ($NODE) — rode o install.sh de novo" "Node not found ($NODE) — run install.sh again")" >&2
+        exit 1
+    fi
+    if [ ! -f "$APP_DIR/server.mjs" ]; then
+        printf '[%s ERRO] %s\n' "$APP" "$(tr_ "app ausente em $APP_DIR" "app missing at $APP_DIR")" >&2
+        exit 1
+    fi
+    mkdir -p "$CFG/run" "$CFG/logs" 2>/dev/null || true
+    printf '%s\n' "$$" > "$CFG/run/$port.pid"
+    cd "$APP_DIR" || exit 1
+    export PORT="$port" HOST="$APP_HOST"
+    exec "$NODE" "$APP_DIR/server.mjs"
+}
+
+cmd_boot() {   # $1=porta — linha @reboot do cron: sobe se não estiver no ar; não toca na persistência
+    local port="$1"
+    validate_port "$port"
+    if [ -n "$(pid_on_port "$port")" ]; then exit 0; fi
+    start_plain "$port"
+    if ! iamnexa_wait_http "$port" 20; then
+        printf '[%s ERRO] %s\n' "$APP" "$(tr_ "boot: o app não subiu na porta $port" "boot: the app did not start on port $port")" >&2
+        exit 1
+    fi
+    exit 0
+}
+
+# ============================================================ status / update / uninstall
+remote_version() { curl -m 6 -fsSL "$RAW_BASE/VERSION" 2>/dev/null | tr -d '[:space:]' || true; }
+
+cmd_status() {
+    local pid port http sup probe local_v remote_v health
+    probe=$(iamnexa_probe_host "$APP_HOST")
+    printf '%s %s — %s\n' "$APP" "$APP_VERSION" "$APP_TITLE"
+    while read -r pid port; do
+        [ -n "$pid" ] || continue
+        http="n/d"
+        if [ "$port" != "?" ]; then
+            http=$(iamnexa_http_code "http://$probe:$port/" 3)
+            iamnexa_wait_http "$port" 2 || http="${http}!"
+        fi
+        sup=$(tr_ "avulso" "unsupervised")
+        is_managed_pid "$pid" && sup="$SERVICE_ID"
+        printf '%s\n' "$(tr_ "ativo: SIM (porta $port, pid $pid, http $http, $sup)" "active: YES (port $port, pid $pid, http $http, $sup)")"
+    done <<< "$(our_instances)"
+    if [ -z "$(our_instances)" ]; then
+        printf '%s\n' "$(tr_ "ativo: NÃO" "active: NO")"
+    fi
+    if [ -s "$APP_DIR/VERSION" ]; then
+        local_v=$(tr -d '[:space:]' < "$APP_DIR/VERSION") || local_v=""
+        if health=$(install_health); then
+            health="OK"
+        else
+            health="$(tr_ "FALTANDO:$health — rode: $APP update" "MISSING:$health — run: $APP update")"
+        fi
+        printf '%s\n' "$(tr_ "instalação: ${local_v:-?} em $APP_DIR · node $("$NODE" -v 2>/dev/null || echo '?') · arquivos: $health" "install: ${local_v:-?} at $APP_DIR · node $("$NODE" -v 2>/dev/null || echo '?') · files: $health")"
+        remote_v=$(remote_version)
+        if [ -z "$remote_v" ]; then
+            printf '%s\n' "$(tr_ "versão remota: n/d (sem rede ou repositório fora do ar)" "remote version: n/a (offline or repository unreachable)")"
+        elif [ "$remote_v" = "$local_v" ] && [ "$health" = OK ]; then
+            printf '%s\n' "$(tr_ "versão remota: $remote_v (atual)" "remote version: $remote_v (up to date)")"
+        else
+            printf '%s\n' "$(tr_ "versão remota: $remote_v (NOVA — $APP update)" "remote version: $remote_v (NEW — $APP update)")"
+        fi
+    else
+        printf '%s\n' "$(tr_ "instalação: AUSENTE em $APP_DIR — rode o install.sh do repositório $APP_REPO" "install: MISSING at $APP_DIR — run install.sh from repository $APP_REPO")"
+    fi
+    printf '%s\n' "$(tr_ "persist: $(persist_label) · backend: $(persist_backend)" "persist: $(persist_label) · backend: $(persist_backend)")"
+    if printf '%s' "$(persist_label)" | grep -q '\*'; then
+        printf '%s\n' "$(tr_ "  ↳ divergente (registro ≠ pedido): rode '$APP persist-on' ou '$APP persist-off' para alinhar" "  ↳ out of sync (registration ≠ request): run '$APP persist-on' or '$APP persist-off' to align")"
+    fi
+    if [ -n "$WARNINGS" ]; then
+        printf '%s\n' "$(tr_ "avisos: $WARNINGS" "warnings: $WARNINGS")"
+    fi
+    return 0
+}
+
+cmd_update() {
+    local local_v remote_v rc=0
+    lock_or_die
+    remote_v=$(remote_version)
+    [ -n "$remote_v" ] || die "$(tr_ "não consegui ler a versão remota ($RAW_BASE/VERSION) — sem rede?" "could not read the remote version ($RAW_BASE/VERSION) — offline?")"
+    local_v=$(tr -d '[:space:]' 2>/dev/null < "$APP_DIR/VERSION") || local_v=""
+    if install_health && [ "$local_v" = "$remote_v" ]; then
+        say "$(tr_ "já está na versão $local_v — nada a atualizar" "already at version $local_v — nothing to update")"
+        return 0
+    fi
+    say "$(tr_ "atualizando: ${local_v:-nenhuma} → $remote_v" "updating: ${local_v:-none} → $remote_v")"
+    iamnexa_lock_release   # o instalador tem o próprio lock de instância única — não aninhar
+    curl -m 900 -fsSL "$RAW_BASE/install.sh" | bash || rc=$?
+    local_v=$(tr -d '[:space:]' 2>/dev/null < "$APP_DIR/VERSION") || local_v=""
+    if [ "$local_v" = "$remote_v" ] && install_health; then
+        say "$(tr_ "$APP $local_v instalado" "$APP $local_v installed")"
+        if [ "$rc" != 0 ]; then warn "$(tr_ "o instalador terminou com ressalvas (rc=$rc)" "the installer finished with warnings (rc=$rc)")"; fi
+        return 0
+    fi
+    die "$(tr_ "a atualização não concluiu (instalador rc=$rc)" "the update did not complete (installer rc=$rc)")"
+}
+
+cmd_uninstall() {
+    local removed="" pid port
+    lock_or_die
+    case "$APP_DIR" in
+        '' | /) die "$(tr_ "caminho de instalação inesperado: '$APP_DIR'" "unexpected install path: '$APP_DIR'")" ;;
+        */"$APP") ;;
+        *) die "$(tr_ "caminho de instalação inesperado: '$APP_DIR'" "unexpected install path: '$APP_DIR'")" ;;
+    esac
+    persist_disable
+    while read -r pid port; do
+        [ -n "$pid" ] || continue
+        stop_instance "$pid" "$port" || true
+    done <<< "$(our_instances)"
+    if ! wait_no_instances 15; then
+        die "$(tr_ "o $APP ainda está rodando — nada removido" "$APP is still running — nothing removed")"
+    fi
+    rm -f "$BIN_LINK" && removed="$removed $BIN_LINK"
+    rm -rf "$APP_DIR" && removed="$removed $APP_DIR"
+    iamnexa_lock_release
+    rm -rf "$CFG" && removed="$removed $CFG"
+    say "$(tr_ "$APP removido. Apagados:" "$APP uninstalled. Removed:")$removed"
+    say "$(tr_ "Os dados do app vivem no navegador (localStorage) e não são tocados." "The app's data lives in the browser (localStorage) and is not touched.")"
+}
+
+# ============================================================ ajuda
+usage() {
+    if [ "$CLI_LANG" = pt ]; then
+        cat <<EOF
+$APP — controle local do $APP_TITLE (v$APP_VERSION)
+
+  $APP                                    status (ativo/porta/persist) + esta ajuda
+  $APP start [porta] [persist-on|persist-off] [force]
+                                          inicia na porta informada (padrão: $APP_DEFAULT_PORT, ou a última usada)
+                                          • já roda na mesma porta → nada é feito
+                                          • roda em outra porta → encerra aquela e deixa só esta
+                                          • porta em uso por OUTRO app → diz qual processo (nome, pid, dono,
+                                            comando), NÃO inicia e mantém a instância atual
+                                          • force → derruba o que estiver na porta (nosso ou não) e inicia
+                                          • persist-on / persist-off → volta (ou não) depois de reiniciar;
+                                            padrão: off. Sem a flag, uma instância persistente continua assim
+  $APP stop                               encerra o $APP e faz persist-off
+  $APP persist-on | persist-off           só a persistência; não inicia nem encerra nada que esteja no ar
+                                          (parado + persist-on → sobe sozinho no próximo boot)
+  $APP update                             verifica e atualiza, se houver versão nova (idempotente)
+  $APP uninstall | remove | purge         remove tudo (app, CLI, autostart e estado)
+
+  $APP help | version                     esta ajuda | só a versão
+  Variáveis: ${APP_UC}_LANG=pt|en · ${APP_UC}_INSTALL_ROOT (sandbox) · ${APP_UC}_RAW_BASE · HOST=0.0.0.0 (rede)
+  Saída: 0 ok · 1 erro · 2 uso inválido · 3 porta ocupada
+EOF
+    else
+        cat <<EOF
+$APP — local control for $APP_TITLE (v$APP_VERSION)
+
+  $APP                                    status (active/port/persist) + this help
+  $APP start [port] [persist-on|persist-off] [force]
+                                          start on the given port (default: $APP_DEFAULT_PORT, or the last used)
+                                          • already running on the same port → nothing is done
+                                          • running on another port → that one is stopped, only this remains
+                                          • port in use by ANOTHER app → names the process (name, pid, owner,
+                                            command), does NOT start and keeps the current instance
+                                          • force → takes down whatever holds the port (ours or not) and starts
+                                          • persist-on / persist-off → come back (or not) after a reboot;
+                                            default: off. Without the flag, a persistent instance stays persistent
+  $APP stop                               stops $APP and turns persist off
+  $APP persist-on | persist-off           persistence only; starts/stops nothing that is running
+                                          (stopped + persist-on → it comes up by itself on next boot)
+  $APP update                             checks and updates when a new version exists (idempotent)
+  $APP uninstall | remove | purge         removes everything (app, CLI, autostart and state)
+
+  $APP help | version                     this help | version only
+  Variables: ${APP_UC}_LANG=pt|en · ${APP_UC}_INSTALL_ROOT (sandbox) · ${APP_UC}_RAW_BASE · HOST=0.0.0.0 (network)
+  Exit: 0 ok · 1 error · 2 invalid usage · 3 port busy
+EOF
+    fi
+}
+
+validate_port() {
+    case "$1" in
+        '' | *[!0-9]*) die "$(tr_ "porta inválida: '$1'" "invalid port: '$1'")" 2 ;;
+    esac
+    if [ "$1" -lt 1 ] || [ "$1" -gt 65535 ]; then
+        die "$(tr_ "porta fora do intervalo 1-65535: $1" "port out of range 1-65535: $1")" 2
+    fi
+}
+
+# ============================================================ despacho
+ACTION="" PORT="" PERSIST="" FORCE=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        start | stop | update | uninstall | remove | purge | status | help | version)
+            if [ -n "$ACTION" ] && [ "$ACTION" != "$1" ]; then
+                die "$(tr_ "só uma ação por vez ('$ACTION' e '$1')" "one action at a time ('$ACTION' and '$1')")" 2
+            fi
+            ACTION="$1"
+            ;;
+        --help | -h) ACTION="help" ;;
+        --version | -v) ACTION="version" ;;
+        --status) ACTION="status" ;;
+        persist-on | persist-off)
+            [ -z "$PERSIST" ] || die "$(tr_ "persist informado duas vezes" "persist given twice")" 2
+            PERSIST="${1#persist-}"
+            ;;
+        force | --force) FORCE=1 ;;
+        --port | -p | --lang)
+            if [ $# -lt 2 ]; then die "$(tr_ "$1 precisa de um valor" "$1 needs a value")" 2; fi
+            if [ "$1" = --lang ]; then CLI_LANG="$2"; else PORT="$2"; fi
+            shift
+            ;;
+        _run | _boot) ACTION="$1" ;;
+        [0-9] | [0-9][0-9] | [0-9][0-9][0-9] | [0-9][0-9][0-9][0-9] | [0-9][0-9][0-9][0-9][0-9])
+            [ -z "$PORT" ] || die "$(tr_ "porta informada duas vezes" "port given twice")" 2
+            PORT="$1"
+            ;;
+        *)
+            printf '[%s ERRO] %s\n' "$APP" "$(tr_ "opção desconhecida: $1" "unknown option: $1")" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+# Ação implícita: porta sem ação = start; só persist = o comando avulso de persistência.
+if [ -z "$ACTION" ]; then
+    if [ -n "$PORT" ]; then
+        ACTION="start"
+    elif [ -n "$PERSIST" ]; then
+        ACTION="persist-$PERSIST"
+        PERSIST=""
+    elif [ "$FORCE" = 1 ]; then
+        die "$(tr_ "'force' sem ação (use: $APP start [porta] force)" "'force' without an action (use: $APP start [port] force)")" 2
+    fi
+fi
+[ -n "$ACTION" ] || ACTION="status"
+case "$ACTION" in
+    stop | update | uninstall | remove | purge | help | version | status | persist-on | persist-off)
+        if [ -n "$PORT$PERSIST" ] || [ "$FORCE" = 1 ]; then
+            die "$(tr_ "'$ACTION' não aceita porta, persist nem force" "'$ACTION' does not take port, persist or force")" 2
+        fi
+        ;;
+esac
+
+# `_run` troca o processo pelo Node: não há lock (o trap do lock nunca rodaria).
+case "$ACTION" in
+    _run) cmd_run "${PORT:-$APP_DEFAULT_PORT}" ;;
+    _boot) cmd_boot "${PORT:-$APP_DEFAULT_PORT}" ;;
+esac
+
+case "$ACTION" in
+    start)
+        if [ -z "$PORT" ]; then
+            PORT=$(tr -d '[:space:]' 2>/dev/null < "$CFG/port") || PORT=""
+        fi
+        [ -n "$PORT" ] || PORT="$APP_DEFAULT_PORT"
+        cmd_start "$PORT" "$PERSIST" "$FORCE"
+        ;;
+    stop) cmd_stop ;;
+    persist-on | persist-off) cmd_persist "${ACTION#persist-}" ;;
+    update) cmd_update ;;
+    uninstall | remove | purge) cmd_uninstall ;;
+    help) usage ;;
+    version) printf '%s\n' "$APP_VERSION" ;;
+    status)
+        cmd_status
+        printf '\n'
+        usage
+        ;;
+esac
