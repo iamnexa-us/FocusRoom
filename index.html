@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en" data-theme="cozy">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Focus Room</title>
+  <meta name="description" content="An immersive focus room with a customizable Pomodoro timer, ambient soundscapes, daily tasks, session history and a productivity heatmap. Works offline, stores everything locally.">
+  <meta name="theme-color" content="#171210">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/base.css">
+  <link rel="stylesheet" href="css/layout.css">
+  <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/timer.css">
+  <link rel="stylesheet" href="css/tasks.css">
+  <link rel="stylesheet" href="css/journal.css">
+  <link rel="stylesheet" href="css/overlays.css">
+  <script>
+    // Apply the saved theme before first paint to avoid a flash.
+    try {
+      var saved = JSON.parse(localStorage.getItem('focus-room:v1'));
+      if (saved && /^(cozy|rainy|forest|minimal)$/.test(saved.theme)) document.documentElement.dataset.theme = saved.theme;
+    } catch (e) {}
+  </script>
+</head>
+<body>
+  <canvas id="scene" aria-hidden="true"></canvas>
+  <div class="atmosphere" aria-hidden="true"></div>
+
+  <div class="app" id="app">
+    <header class="topbar">
+      <a class="brand" href="./" aria-label="Focus Room">
+        <span class="brand-mark"><i data-icon="target"></i></span>
+        <span class="brand-name">Focus Room</span>
+      </a>
+
+      <nav class="theme-switch" role="radiogroup" aria-label="Environment">
+        <button class="theme-btn" role="radio" aria-checked="true" data-theme-choice="cozy" title="Cozy (1)"><i data-icon="flame"></i><span class="label">Cozy</span></button>
+        <button class="theme-btn" role="radio" aria-checked="false" data-theme-choice="rainy" title="Rainy (2)"><i data-icon="cloud-rain"></i><span class="label">Rainy</span></button>
+        <button class="theme-btn" role="radio" aria-checked="false" data-theme-choice="forest" title="Forest (3)"><i data-icon="trees"></i><span class="label">Forest</span></button>
+        <button class="theme-btn" role="radio" aria-checked="false" data-theme-choice="minimal" title="Minimal (4)"><i data-icon="circle"></i><span class="label">Minimal</span></button>
+      </nav>
+
+      <div class="topbar-actions">
+        <nav class="view-switch" role="radiogroup" aria-label="View">
+          <button class="view-btn is-active" role="radio" aria-checked="true" data-view-choice="room" title="Room (J)"><i data-icon="timer"></i><span class="label">Room</span></button>
+          <button class="view-btn" role="radio" aria-checked="false" data-view-choice="journal" title="Journal (J)"><i data-icon="bar-chart"></i><span class="label">Journal</span></button>
+        </nav>
+        <button class="icon-btn tasks-toggle" id="tasksToggle" title="Tasks (T)" aria-label="Toggle tasks"><i data-icon="list"></i></button>
+        <button class="icon-btn" id="soundToggle" title="Mute ambience (M)" aria-label="Mute ambience"><i data-icon="volume"></i></button>
+        <button class="icon-btn zen-btn" id="zenBtn" title="Zen mode (fullscreen)" aria-label="Zen mode"><i data-icon="maximize"></i></button>
+        <button class="icon-btn" id="settingsBtn" title="Settings (,)" aria-label="Settings"><i data-icon="settings"></i></button>
+      </div>
+    </header>
+
+    <main class="main">
+      <aside class="panel tasks-panel" id="tasksPanel" aria-label="Tasks">
+        <div class="panel-head">
+          <h2 class="panel-title">Today <span class="panel-count" id="taskCount"></span></h2>
+          <button class="icon-btn sm tasks-close" id="tasksClose" type="button" aria-label="Close tasks"><i data-icon="x"></i></button>
+        </div>
+        <form class="task-form" id="taskForm" autocomplete="off">
+          <div class="task-input-wrap">
+            <span class="icon task-input-icon"><i data-icon="plus"></i></span>
+            <input id="taskInput" type="text" placeholder="Add a task and press Enter" maxlength="200" aria-label="New task">
+          </div>
+          <select id="taskEstimate" class="select" aria-label="Estimated sessions"></select>
+        </form>
+        <ul class="task-list" id="taskList" role="radiogroup" aria-label="Today's tasks — the focused task is checked"></ul>
+        <div class="task-empty" id="taskEmpty" hidden>
+          <span class="icon"><i data-icon="list"></i></span>
+          <p>No tasks yet.</p>
+          <p class="muted">Add what you'll focus on. Each finished session counts toward it.</p>
+        </div>
+        <div class="backlog" id="backlog" hidden>
+          <button class="backlog-head" id="backlogToggle" type="button" aria-expanded="false">
+            <span class="icon chevron"><i data-icon="chevron"></i></span>
+            <span>From earlier days</span>
+            <span class="panel-count" id="backlogCount"></span>
+          </button>
+          <ul class="task-list" id="backlogList" role="radiogroup" aria-label="Tasks from earlier days" hidden></ul>
+          <button class="btn ghost sm backlog-bring" id="backlogBring" type="button" hidden>Bring to today</button>
+        </div>
+      </aside>
+
+      <section class="stage" data-view="room" data-mode="focus" data-status="idle">
+        <div class="timer-modes" role="radiogroup" aria-label="Timer mode">
+          <button class="mode-btn is-active" role="radio" data-mode="focus" aria-checked="true">Focus</button>
+          <button class="mode-btn" role="radio" data-mode="shortBreak" aria-checked="false">Short break</button>
+          <button class="mode-btn" role="radio" data-mode="longBreak" aria-checked="false">Long break</button>
+        </div>
+
+        <div class="ring-wrap">
+          <svg class="ring" viewBox="0 0 400 400" aria-hidden="true">
+            <circle class="ring-track" cx="200" cy="200" r="184"/>
+            <circle class="ring-progress" id="ringProgress" cx="200" cy="200" r="184"/>
+          </svg>
+          <div class="ring-inner">
+            <div class="time" id="time" role="timer" aria-live="off">25:00</div>
+            <div class="timer-sub" id="timerSub">Focus · session 1 of 4</div>
+          </div>
+        </div>
+
+        <button class="focus-on" id="focusOn" type="button" title="Choose a task">
+          <span class="focus-on-label">Focusing on</span>
+          <span class="focus-on-title" id="focusOnTitle">Pick a task</span>
+          <span class="focus-on-est" id="focusEst"></span>
+        </button>
+
+        <div class="timer-controls">
+          <button class="icon-btn lg" id="resetBtn" type="button" title="Reset (R)" aria-label="Reset"><i data-icon="rotate"></i></button>
+          <button class="play-btn" id="playBtn" type="button" title="Start (Space)" aria-label="Start"><i data-icon="play"></i></button>
+          <button class="icon-btn lg" id="skipBtn" type="button" title="Skip (S)" aria-label="Skip"><i data-icon="skip"></i></button>
+        </div>
+        <div class="cycle-dots" id="cycleDots" aria-hidden="true"></div>
+      </section>
+
+      <section class="journal" data-view="journal" hidden aria-label="Journal">
+        <div class="stats-grid" id="statsGrid"></div>
+        <div class="card heatmap-card">
+          <div class="card-head">
+            <h3>Focus heatmap</h3>
+            <span class="muted" id="heatmapTotal"></span>
+          </div>
+          <div id="heatmap"></div>
+          <div class="hm-legend"><span>Less</span><i class="hm-cell" data-level="0"></i><i class="hm-cell" data-level="1"></i><i class="hm-cell" data-level="2"></i><i class="hm-cell" data-level="3"></i><i class="hm-cell" data-level="4"></i><span>More</span></div>
+        </div>
+        <div class="journal-row">
+          <div class="card week-card">
+            <div class="card-head"><h3>Last 7 days</h3><span class="muted">minutes</span></div>
+            <div class="bars" id="weekBars"></div>
+          </div>
+          <div class="card history-card">
+            <div class="card-head"><h3>Sessions</h3><span class="muted" id="historyCount"></span></div>
+            <div class="history" id="historyList"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="mixer" id="mixer" aria-label="Ambient sounds">
+      <div class="mixer-chips" role="group" aria-label="Sound layers">
+        <button class="chip" type="button" data-layer="rain" aria-pressed="false" aria-label="Rain"><i data-icon="cloud-rain"></i><span class="label">Rain</span></button>
+        <button class="chip" type="button" data-layer="thunder" aria-pressed="false" aria-label="Thunder"><i data-icon="zap"></i><span class="label">Thunder</span></button>
+        <button class="chip" type="button" data-layer="fire" aria-pressed="false" aria-label="Fireplace"><i data-icon="flame"></i><span class="label">Fireplace</span></button>
+        <button class="chip" type="button" data-layer="wind" aria-pressed="false" aria-label="Wind"><i data-icon="wind"></i><span class="label">Wind</span></button>
+        <button class="chip" type="button" data-layer="birds" aria-pressed="false" aria-label="Birds"><i data-icon="bird"></i><span class="label">Birds</span></button>
+        <button class="chip" type="button" data-layer="stream" aria-pressed="false" aria-label="Stream"><i data-icon="waves"></i><span class="label">Stream</span></button>
+        <button class="chip" type="button" data-layer="brown" aria-pressed="false" aria-label="Deep focus"><i data-icon="moon"></i><span class="label">Deep focus</span></button>
+      </div>
+      <div class="mixer-volume">
+        <span class="mixer-volume-label" id="volumeLabel">Rain</span>
+        <input type="range" class="range" id="volumeSlider" min="0" max="100" value="0" aria-label="Layer volume">
+      </div>
+      <div class="mixer-today" id="todaySummary"></div>
+    </footer>
+
+    <div class="backdrop" id="backdrop" hidden></div>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="toastRoot" class="toast-root" aria-live="polite"></div>
+
+  <script type="module" src="js/main.js"></script>
+</body>
+</html>

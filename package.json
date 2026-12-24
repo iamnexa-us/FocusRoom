@@ -1,0 +1,13 @@
+{
+  "name": "focus-room",
+  "version": "1.0.0",
+  "description": "An immersive focus room: Pomodoro timer, ambient soundscapes, daily tasks, session history and a productivity heatmap. Zero dependencies, fully local.",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "e2e": "node tests/e2e/e2e.mjs",
+    "check": "find js tests -name '*.js' -print0 | xargs -0 -n1 node --check && node --check server.mjs && node --check tests/e2e/e2e.mjs && node --check tests/e2e/cdp.mjs && echo 'syntax OK'"
+  }
+}
