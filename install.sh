@@ -497,9 +497,13 @@ wait_no_instances() {   # $1=timeout(s)
 start_plain() {   # $1=porta → processo avulso (sem supervisor); imprime o pid quando sobe
     local port="$1" launcher="nohup"
     command -v setsid >/dev/null 2>&1 && launcher="setsid nohup"
-    # shellcheck disable=SC2086
+    # O "&" vale SÓ para o comando com seus redirecionamentos. Se valesse para uma lista
+    # ("cd X && nohup … &"), o bash ficaria como pai do servidor, esperando-o — e herdando o
+    # stdout do CLI: um `focusroom start | tee log` nunca terminava (o pipe ficava aberto).
     (
-        cd "$APP_DIR" 2>/dev/null && PORT="$port" HOST="$APP_HOST" $launcher "$CLI_SELF" _run "$port" >> "$LOG" 2>&1 < /dev/null &
+        cd "$APP_DIR" 2>/dev/null || exit 0
+        # shellcheck disable=SC2086
+        PORT="$port" HOST="$APP_HOST" $launcher "$CLI_SELF" _run "$port" >> "$LOG" 2>&1 < /dev/null &
     )
     sleep 0.4
     pid_on_port "$port"
